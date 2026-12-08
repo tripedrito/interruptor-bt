@@ -52,6 +52,19 @@
   .wifi.open { border-color:#2f7bff; }
   .wifi.late { border-color:#d33; }
   .wifi[hidden] { display:none; }
+  .bat { margin:8px 0; padding:10px; border-radius:12px; font-size:20px; font-weight:600; color:#fff; }
+  .bat.weak { background:#d98a00; }
+  .bat.bad { background:#c62828; }
+  .bat[hidden] { display:none; }
+  .plant { margin:8px 0; padding:10px; border-radius:12px; background:var(--card); font-size:16px; }
+  .plant b { font-size:20px; }
+  .plant.on { border:2px solid #2e7d32; }
+  .plant[hidden] { display:none; }
+  .doors { margin:8px 0 16px; }
+  .doors .row { display:flex; gap:8px; align-items:center; margin:6px 0; }
+  .doors .row span { flex:1 1 30%; font-size:18px; font-weight:600; text-align:left; }
+  .doors .row button { flex:1 1 35%; margin:0; padding:14px 6px; font-size:18px; }
+  .doors[hidden] { display:none; }
 </style>
 </head>
 <body>
@@ -66,6 +79,9 @@
     <svg viewBox="0 0 100 100" aria-hidden="true"><path d="M50 10 V50"/><path d="M26.4 29.9 A34 34 0 1 0 73.6 29.9"/></svg>
   </button>
   <div class="hint" style="margin:0 0 6px">Mantenga presionado para ACTIVAR (2 min). Toque para DESACTIVAR.</div>
+  <div id="bat" class="bat" hidden></div>
+  <div id="plant" class="plant" hidden></div>
+  <div id="doors" class="doors" hidden></div>
   <div id="wifi" class="wifi" hidden></div>
   <div id="msg">Toque ESTADO para consultar.</div>
   <div id="info" class="hint" style="margin:-12px 0 16px;font-size:14px;opacity:.85"></div>
@@ -96,6 +112,10 @@
     <input id="newpin" maxlength="8" autocomplete="off" autocapitalize="off" autocorrect="off">
     <button id="setpin" style="font-size:18px;padding:10px">Poner / cambiar PIN</button>
     <button id="deluser" style="font-size:18px;padding:10px">Eliminar usuario</button>
+    <button id="resetpart" style="font-size:18px;padding:10px">Poner a 0 el contador parcial de la planta</button>
+    <button id="testnow" style="font-size:18px;padding:10px">Probar las baterias ahora</button>
+    <button id="autotoggle" style="font-size:18px;padding:10px">Arranque automatico de la planta: activar / desactivar</button>
+    <button id="otanow" style="font-size:18px;padding:10px">Actualizar el programa del equipo por Internet</button>
   </details>
 </main>
 <script>
@@ -103,14 +123,14 @@ const SVC   = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 const NONCE = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 const CMD   = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 const STAT  = '6e400004-b5a3-f393-e0a9-e50e24dcca9e';
-const ON = 1, OFF = 2, STATUS = 3, SETPIN = 4, DELUSER = 5;
+const ON = 1, OFF = 2, STATUS = 3, SETPIN = 4, DELUSER = 5, RESETPART = 6, TESTNOW = 7, AUTO = 8, DOOR = 9, OTA = 10;
 
 const $ = id => document.getElementById(id);
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 };
-let bleDevice = null, busy = false, countdown = null;
+let bleDevice = null, busy = false, countdown = null, lastOnAt = 0;   // lastOnAt: cuando se confirmo el ultimo ACTIVAR (evita apagarlo por un toque impaciente)
 
 function parseDevs() {
   return ($('devs').value || '').split('\n').map(l => l.trim()).filter(Boolean).map(l => {
@@ -220,14 +240,59 @@ function showInfo(j) {
     if (j.ac === 0 && typeof j.eta === 'number' && j.eta >= 0) b += ' (dura ~' + dur(j.eta) + ')';
     L.push(b);
   }
+  if (j.ac === 0 && j.lv >= 2) L.push('BATERIA CRITICA');
+  else if (j.ac === 0 && j.lv === 1) L.push('Bateria BAJA');
+  if (hs & 32 && typeof j.au === 'number') {
+    if (j.au & 1) L.push('ORDEN AUTOMATICA EN CURSO' + (j.au & 64 ? ' (la planta no responde)' : j.au & 32 ? ' (planta confirmada)' : ''));
+    if ((hs & 8) && !(j.au & 16)) L.push('Inversor APAGADO');
+  }
   $('info').textContent = L.join('  |  ');
   const D = [];
+  if (hs & 32 && typeof j.au === 'number') D.push('Arranque automatico: por bateria ' + (j.au & 2 ? 'AUTO' : 'OFF (jumper)') + ', por inversor ' + (j.au & 4 ? 'AUTO' : 'OFF (jumper)') + ', administrador ' + (j.au & 8 ? 'habilitado' : 'DESHABILITADO'));
   if (j.net) D.push('Red WiFi: ' + j.net + (j.rs ? ' (' + j.rs + ' dBm)' : ''));
   if (typeof j.md === 'number') D.push('Caidas de MQTT ' + j.md + ', de WiFi ' + j.wd + (j.hp ? ' | memoria libre ' + j.hp + ' KB (minima ' + j.mh + ')' : '') + (j.up ? ' | encendido hace ' + dur(j.up / 3600) : ''));
   if (j.vb) D.push('Voltaje de bateria: ' + j.vb + ' V');
+  if (typeof j.sg === 'number' && j.sg >= 0) D.push('Hundimiento de la bateria: ' + j.sg + ' mV');
+  if (typeof j.ri === 'number' && j.ri >= 0) D.push('Ultima prueba de baterias: ' + j.ri + ' mohm' + (j.td ? ' (' + fecha(j.td) + ')' : '') + (j.tm ? ' - en curso' : ''));
+  // Planta: solo si la placa tiene la entrada de la planta
+  const pe = $('plant');
+  if (j.hs & 4 && typeof j.pt === 'number') {
+    const h = s => (s / 3600).toFixed(1).replace('.', ',') + ' h';
+    pe.className = 'plant' + (j.pl ? ' on' : '');
+    pe.innerHTML = '<b>Planta: ' + (j.pl ? 'FUNCIONANDO' : 'apagada') + '</b><br>Parcial ' + h(j.pp) + ' | Total ' + h(j.pt);
+    pe.hidden = false;
+  } else pe.hidden = true;
+  if (j.dr !== undefined) renderDoors(j.dr);          // por Bluetooth el estado no trae las puertas: se conservan las ultimas
   if (j.ts) D.push('Ultimo dato: ' + fecha(j.ts));
   $('diag').textContent = D.join('\n');
+  // Salud de las baterias: solo aparece si hay problema (mensaje corto)
+  const bt = $('bat');
+  if (j.bh === 2) { bt.textContent = 'Cambie las baterias'; bt.className = 'bat bad'; bt.hidden = false; }
+  else if (j.bh === 1) { bt.textContent = 'Baterias debiles'; bt.className = 'bat weak'; bt.hidden = false; }
+  else bt.hidden = true;
   renderWifi();
+}
+
+// Puertas (transmisor de 433 MHz del equipo): un par de botones por puerta, con confirmacion para no mover una puerta por un toque accidental.
+let doorsKey = '';
+function renderDoors(names) {
+  const el = $('doors');
+  if (!Array.isArray(names) || !names.length) { el.hidden = true; doorsKey = ''; return; }
+  const key = names.join('|');
+  el.hidden = false;
+  if (key === doorsKey) return;
+  doorsKey = key;
+  el.innerHTML = '';
+  names.forEach((n, i) => {
+    const row = document.createElement('div'); row.className = 'row';
+    const lbl = document.createElement('span'); lbl.textContent = n; row.appendChild(lbl);
+    [['SUBIR', 1], ['BAJAR', 2]].forEach(([t, dir]) => {
+      const b = document.createElement('button'); b.textContent = t;
+      b.onclick = () => { if (!busy && confirm(t + ' ' + n + '?')) send(DOOR, (i + 1) * 10 + dir); };
+      row.appendChild(b);
+    });
+    el.appendChild(row);
+  });
 }
 
 // Aviso grande: cuando vuelve la conexion (cuenta regresiva) o hasta cuando esta abierta.
@@ -266,12 +331,23 @@ function recienteEnLinea(j) {
 const EVT = {
   1: x => 'Se fue la corriente: paso a bateria',
   2: x => 'Volvio la corriente',
-  3: x => 'Ahorro de bateria: WiFi se apaga y enciende cada 20 min (' + x + ' ciclo' + (x === 1 ? '' : 's') + ')',
+  3: x => 'Ahorro de bateria: el WiFi se enciende por ventanas (' + x + ' ciclo' + (x === 1 ? '' : 's') + ')',
   5: x => 'Se cayo internet (con corriente)',
   6: x => 'Internet restablecido',
   7: x => 'Cambio a la red WiFi de respaldo n.º ' + (x + 1),
   8: x => 'El equipo se reinicio' + (x === 1 ? ' (encendido)' : x === 9 ? ' (falta de voltaje)' : ' (causa ' + x + ')'),
-  9: x => 'Se activo la red de emergencia'
+  9: x => 'Se activo la red de emergencia',
+  10: x => 'Planta encendida',
+  11: x => 'Planta apagada (funciono ' + x + ' min)',
+  12: x => 'Entrada auxiliar activa',
+  13: x => 'Entrada auxiliar inactiva',
+  14: x => 'Contador parcial de la planta puesto a 0',
+  15: x => 'Prueba de baterias: ' + (x === 0 ? 'bien' : x === 1 ? 'debiles' : 'cambiar'),
+  16: x => 'Orden automatica de arranque de la planta',
+  17: x => 'Orden automatica terminada (' + (x === 1 ? 'volvio la corriente' : 'maximo 30 min') + ')',
+  18: x => 'Inversor apagado' + (x ? ' (con electricidad)' : ' (sin electricidad)'),
+  19: x => 'Inversor encendido',
+  20: x => 'Puerta ' + Math.floor(x / 10) + ': ' + (x % 10 === 1 ? 'SUBIR' : 'BAJAR')
 };
 function showLog(arr) {
   const box = $('histlist');
@@ -327,6 +403,11 @@ async function refresh() {
 function show(on, left, ok, cmd) {
   clearInterval(countdown);
   setPower(on ? 'on' : 'off');
+  if (cmd === DOOR) { setMsg(ok ? 'Orden enviada a la puerta.' : 'No se pudo (revise el PIN o la configuracion de puertas del equipo).'); return; }
+  if (cmd === RESETPART) { setMsg(ok ? 'Contador parcial en 0.' : 'No se pudo (solo el administrador, y la placa debe tener la entrada de la planta).'); return; }
+  if (cmd === OTA) { setMsg(ok ? 'Actualizacion pedida: el equipo baja el programa y se reinicia (1 a 2 min). Si no puede, llega un aviso.' : 'No se pudo (solo el administrador, y el equipo debe tener la actualizacion por Internet).'); return; }
+  if (cmd === AUTO) { setMsg(ok ? 'Arranque automatico: cambio aplicado.' : 'No se pudo (solo el administrador, y la placa debe ser la V2.3).'); return; }
+  if (cmd === TESTNOW) { setMsg(ok ? 'Prueba de baterias pedida: empieza en unos segundos y dura ~4 min.' : 'No se pudo (solo el administrador, y la placa debe tener el rele de prueba).'); return; }
   if (cmd === SETPIN || cmd === DELUSER) { setMsg(ok ? 'Listo: el cambio se aplico.' : 'No autorizado (revise que sea el administrador y el PIN).'); return; }
   const expected = cmd === ON ? true : cmd === OFF ? false : on;
   if (!ok || on !== expected) { setMsg('PIN o usuario incorrectos (o bloqueado 60 s).'); return; }
@@ -416,6 +497,11 @@ async function sendBle(d, cmd, arg, newPin) {
         r.eta = e === 255 ? -1 : e;
         if (nm !== 65535) { r.wf = 0; r.nx = Date.now() / 1000 + nm * 60; }
       }
+      if (st.byteLength >= 16 && (f & 128)) { r.hs |= 32; r.au = st.getUint8(15); r.lv = (f & 64) ? 1 : (f & 4) ? 2 : 0; }
+      if (st.byteLength >= 15) {        // planta: flags bit3 funcionando, bit4 auxiliar, bit5 hay sensor; luego parcial y total en segundos
+        r.pl = f & 8 ? 1 : 0; r.ax = f & 16 ? 1 : 0;
+        if (f & 32) { r.hs |= 4; r.pp = st.getUint32(7, true); r.pt = st.getUint32(11, true); }
+      }
     }
     return r;
   } finally {
@@ -432,6 +518,7 @@ async function send(cmd, arg = 0, newPin = '') {
     setMsg(mode() === 'net' ? 'Conectando por Internet...' : 'Buscando por Bluetooth...');
     const r = mode() === 'net' ? await sendNet(d, cmd, arg, newPin) : await sendBle(d, cmd, arg, newPin);
     show(!!r.on, r.left, !!r.ok, cmd);
+    if (cmd === ON && r.ok && r.on) lastOnAt = Date.now();
     showInfo(r);
   } catch (e) {
     if (e.name === 'NotFoundError') bleDevice = null;
@@ -454,7 +541,11 @@ $('icon').addEventListener('pointerdown', () => {
 $('icon').addEventListener('click', e => {
   if (held) { held = false; return; }                     // el click que sigue a una pulsacion larga
   if (busy) return;
-  if (powerState() === 'on') { send(OFF); return; }
+  if (powerState() === 'on') {
+    const s = Math.round((Date.now() - lastOnAt) / 1000);
+    if (lastOnAt && s < 20) { setMsg('Acaba de activarse hace ' + s + ' s: la planta tarda en responder. Espere; para desactivar toque de nuevo pasados 20 s.'); return; }
+    send(OFF); return;
+  }
   if (e.detail === 0) { if (confirm('Activar por 2 minutos?')) send(ON); return; }   // con el teclado
   setMsg('Mantenga presionado el boton 1 segundo para ACTIVAR.');
 });
@@ -473,6 +564,23 @@ $('setpin').onclick = () => {
   const p = $('newpin').value;
   if (!/^[A-Za-z0-9]{8}$/.test(p)) { setMsg('El PIN nuevo debe tener 8 letras o numeros (sin simbolos).'); return; }
   send(SETPIN, parseInt($('slot').value, 10), p).then(() => { $('newpin').value = ''; });
+};
+$('resetpart').onclick = () => {
+  if (!adminCheck()) return;
+  if (confirm('Poner a 0 el contador PARCIAL de horas de la planta en ' + currentDev().name + '? (el total no se borra)')) send(RESETPART);
+};
+$('testnow').onclick = () => {
+  if (!adminCheck()) return;
+  if (confirm('Probar las baterias ahora? Durante ~4 minutos el equipo corta el cargador y usa la bateria.')) send(TESTNOW);
+};
+$('autotoggle').onclick = () => {
+  if (!adminCheck()) return;
+  const on = !(lastJ && typeof lastJ.au === 'number' && (lastJ.au & 8));
+  if (confirm((on ? 'ACTIVAR' : 'DESACTIVAR') + ' el arranque automatico de la planta en ' + currentDev().name + '? (los jumpers de la placa tambien deben estar en AUTO)')) send(AUTO, on ? 1 : 0);
+};
+$('otanow').onclick = () => {
+  if (!adminCheck()) return;
+  if (confirm('Actualizar el programa de ' + currentDev().name + ' por Internet? El equipo se reinicia (no se hace con los reles cerrados ni con la planta funcionando).')) send(OTA);
 };
 $('deluser').onclick = () => {
   if (!adminCheck()) return;
